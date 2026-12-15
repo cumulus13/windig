@@ -1,0 +1,127 @@
+name: Release
+
+# Push a tag such as v0.1.0 (it must match `version` in Cargo.toml) to build binaries for every
+# platform, create a GitHub release with checksums and publish the crate to crates.io.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: windig
+
+jobs:
+  verify:
+    name: verify tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc,    ext: zip }
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  ext: tar.gz }
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl, ext: tar.gz, musl: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: tar.gz }
+          # macos-latest = Apple Silicon (macOS 15). macos-13 no longer exists; Intel = macos-15-intel.
+          - { os: macos-latest,     target: aarch64-apple-darwin,      ext: tar.gz }
+          - { os: macos-15-intel,   target: x86_64-apple-darwin,       ext: tar.gz }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Test
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        id: pkg
+        shell: bash
+        run: |
+          name="${BIN}-v${{ needs.verify.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          exe="${BIN}"
+          [ "${{ runner.os }}" = "Windows" ] && exe="${BIN}.exe"
+          cp "target/${{ matrix.target }}/release/$exe" "dist/$name/"
+          cp README.md LICENSE CHANGELOG.md "dist/$name/"
+          cd dist
+          if [ "${{ matrix.ext }}" = "zip" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$name.${{ matrix.ext }}" > "$name.${{ matrix.ext }}.sha256"
+          else
+            shasum -a 256 "$name.${{ matrix.ext }}" > "$name.${{ matrix.ext }}.sha256"
+          fi
+          echo "file=$name.${{ matrix.ext }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windig-${{ matrix.target }}
+          path: |
+            dist/${{ steps.pkg.outputs.file }}
+            dist/${{ steps.pkg.outputs.file }}.sha256
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: [verify, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: windig-*
+          merge-multiple: true
+          path: dist
+      - name: Combine checksums
+        run: cd dist && cat *.sha256 > SHA256SUMS.txt && rm -- *.sha256 && ls -l
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+  publish:
+    name: publish to crates.io
+    needs: [verify, build, release]
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo publish
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
