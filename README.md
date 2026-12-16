@@ -163,19 +163,6 @@ cargo clippy --all-targets -- -D warnings
 Requirements: a current stable Rust toolchain. On Windows the MSVC toolchain (Visual Studio Build Tools) is needed
 to build the `ring` crypto dependency; nothing else (no NASM, no CMake).
 
-## Releasing (maintainers)
-
-1. Update `version` in `Cargo.toml` and `CHANGELOG.md`; commit `Cargo.lock`.
-2. Add the repository secret `CARGO_REGISTRY_TOKEN` (crates.io → Account Settings → API Tokens).
-3. `git tag v0.1.0 && git push origin v0.1.0`.
-
-The *Release* workflow verifies that the tag matches `Cargo.toml`, builds and tests all targets, creates the GitHub
-release with archives plus `SHA256SUMS.txt`, and finally runs `cargo publish`. Tags containing a `-` (for example
-`v0.2.0-rc.1`) create a pre-release and skip crates.io.
-
-CI runs on pushes and pull requests to `master`. Note on macOS runners: `macos-13` was retired on 2025-12-04;
-`macos-latest` is Apple Silicon (arm64) and the Intel runner is `macos-15-intel`, so both architectures are covered.
-
 ## Security
 
 `windig` parses untrusted network data. The decoder is memory-safe Rust, bounds-checked, and limits compression
