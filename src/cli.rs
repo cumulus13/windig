@@ -721,6 +721,11 @@ pub fn parse(args: &[String]) -> Result<Action> {
             }
         } else if let Some(c) = RecordClass::parse(&tok) {
             o.qclass = c;
+        } else if tok.contains('.') || tok == "." {
+            o.queries.push(NameQuery {
+                target: Target::Name(tok),
+                types: Vec::new(),
+            });
         } else {
             // o.queries.push(NameQuery {
             //     target: Target::Name(tok),
@@ -729,6 +734,7 @@ pub fn parse(args: &[String]) -> Result<Action> {
             return Err(usage(format!("unknown type or class '{tok}'")));
         }
     }
+    
     if o.queries.is_empty() {
         o.queries.push(NameQuery {
             target: Target::Root,

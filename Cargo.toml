@@ -1,6 +1,6 @@
 [package]
 name = "windig"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 authors = ["Hadi Cahyadi <cumulus13@gmail.com>"]
 description = "A modern, colorful and complete 'dig' for Windows (and Linux/macOS): UDP/TCP/DoT/DoH, DNSSEC records, +trace, JSON output."
