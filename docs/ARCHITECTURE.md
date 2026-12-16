@@ -18,11 +18,13 @@ main.rs ─▶ cli::parse ─▶ app::execute ─▶ query::resolve ─▶ trans
 | `rdata` | Bounded `Reader`, typed RDATA enum, parsing for ~25 types, presentation formatting, annotations (key tags, RRSIG validity) |
 | `message` | Header/question/record/EDNS structures, `Message::from_wire` (tolerates truncated TC messages), `build_query` |
 | `transport` | UDP (ID/QR validation, Windows ICMP reset handling), TCP, DoT (rustls + webpki-roots), DoH (HTTP/1.1 over rustls, chunked decoding) |
-| `servers` | `@server` grammar, presets, system resolver discovery (`ipconfig` on Windows, `resolv.conf` elsewhere), root hints |
+| `servers` | `@server` grammar, presets, system resolver discovery (IP Helper API on Windows, `resolv.conf` elsewhere), root hints |
 | `query` | Retry loop, TCP fallback on TC, EDNS fallback on FORMERR/NOTIMP/BADVERS, response validation |
 | `trace` | Root priming, referral following, glue handling, CNAME restarts |
 | `cli` | dig-style argument parser producing `Options` |
 | `output` / `style` | Colored dig-like view, NOTES generation, `+short`, JSON; zero-dependency ANSI helper |
+| `tsig` | TSIG request signing (HMAC via `ring`) |
+| `winnet` | Windows only: `GetAdaptersAddresses` / `GetNetworkParams` discovery of DNS servers and suffixes |
 | `platform` | Windows: enable virtual terminal processing and UTF-8 code page |
 | `app` | Orchestration: style detection, parallel multi-server queries, batch mode, exit codes |
 

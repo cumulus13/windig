@@ -78,6 +78,30 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Presentation switches for [`RData::to_text_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextOpts {
+    /// Show keys, signatures and digests (`+nocrypto` hides them).
+    pub crypto: bool,
+    /// RFC 3597 `\# len hex` for everything (`+unknownformat`).
+    pub unknown: bool,
+    /// Split long base64/hex fields into chunks of this many characters (0 = off).
+    pub split: usize,
+    /// Expanded multi-line layout (`+multiline`).
+    pub multiline: bool,
+}
+
+impl Default for TextOpts {
+    fn default() -> Self {
+        TextOpts {
+            crypto: true,
+            unknown: false,
+            split: 0,
+            multiline: false,
+        }
+    }
+}
+
 /// Parsed record data.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(missing_docs)]
@@ -369,6 +393,80 @@ impl RData {
         Ok(rd)
     }
 
+    /// Presentation format honoring [`TextOpts`]; `raw` is the RDATA as received.
+    pub fn to_text_with(&self, o: &TextOpts, raw: &[u8]) -> String {
+        if o.unknown {
+            return format!("\\# {} {}", raw.len(), hex_upper(raw));
+        }
+        let mut text = match self {
+            RData::Dnskey {
+                flags,
+                protocol,
+                algorithm,
+                ..
+            } if !o.crypto => {
+                format!(
+                    "{flags} {protocol} {algorithm} [key id = {}]",
+                    self.key_tag().unwrap_or(0)
+                )
+            }
+            RData::Rrsig {
+                type_covered,
+                algorithm,
+                labels,
+                original_ttl,
+                expiration,
+                inception,
+                key_tag,
+                signer,
+                ..
+            } if !o.crypto => {
+                format!(
+                    "{type_covered} {algorithm} {labels} {original_ttl} {} {} {key_tag} {signer} [omitted]",
+                    fmt_dnssec_time(*expiration),
+                    fmt_dnssec_time(*inception)
+                )
+            }
+            RData::Ds {
+                key_tag,
+                algorithm,
+                digest_type,
+                ..
+            } if !o.crypto => {
+                format!("{key_tag} {algorithm} {digest_type} [omitted]")
+            }
+            RData::Soa {
+                mname,
+                rname,
+                serial,
+                refresh,
+                retry,
+                expire,
+                minimum,
+            } if o.multiline => {
+                let human = |v: u32| {
+                    if v >= 60 {
+                        format!(" ({})", human_long(v))
+                    } else {
+                        String::new()
+                    }
+                };
+                format!(
+                    "{mname} {rname} (\n\t\t\t{serial:<10} ; serial\n\t\t\t{refresh:<10} ; refresh{}\n\t\t\t{retry:<10} ; retry{}\n\t\t\t{expire:<10} ; expire{}\n\t\t\t{minimum:<10} ; minimum{}\n\t\t\t)",
+                    human(*refresh),
+                    human(*retry),
+                    human(*expire),
+                    human(*minimum)
+                )
+            }
+            _ => self.to_text(),
+        };
+        if o.split > 0 {
+            text = split_fields(&text, o.split, o.multiline);
+        }
+        text
+    }
+
     /// RFC 4034 appendix B key tag of a DNSKEY.
     pub fn key_tag(&self) -> Option<u16> {
         if let RData::Dnskey {
@@ -613,6 +711,58 @@ impl RData {
     }
 }
 
+/// `3600` → `1 hour`, `90061` → `1 day 1 hour 1 minute 1 second` (dig's `+multiline` comments).
+fn human_long(mut s: u32) -> String {
+    let mut parts = Vec::new();
+    for (n, unit) in [
+        (86_400u32, "day"),
+        (3600, "hour"),
+        (60, "minute"),
+        (1, "second"),
+    ] {
+        if s >= n {
+            let v = s / n;
+            s %= n;
+            parts.push(format!("{v} {unit}{}", if v == 1 { "" } else { "s" }));
+        }
+    }
+    parts.join(" ")
+}
+
+/// Break long base64/hex tokens into `n`-character chunks (optionally inside `( ... )`).
+fn split_fields(text: &str, n: usize, multiline: bool) -> String {
+    let splittable = |t: &str| {
+        t.len() > n
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    };
+    let tokens: Vec<&str> = text.split(' ').collect();
+    let Some(first) = tokens.iter().position(|t| splittable(t)) else {
+        return text.to_string();
+    };
+    let chunks: Vec<String> = tokens[first]
+        .as_bytes()
+        .chunks(n)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect();
+    let prefix = tokens[..first].join(" ");
+    let suffix = tokens[first + 1..].join(" ");
+    let mut out = prefix;
+    if multiline {
+        out.push_str(" (\n\t\t\t");
+        out.push_str(&chunks.join("\n\t\t\t"));
+        out.push_str(" )");
+    } else {
+        out.push(' ');
+        out.push_str(&chunks.join(" "));
+    }
+    if !suffix.is_empty() {
+        out.push(' ');
+        out.push_str(&suffix);
+    }
+    out
+}
+
 fn salt_text(salt: &[u8]) -> String {
     if salt.is_empty() {
         "-".into()
@@ -728,6 +878,71 @@ mod tests {
         assert_eq!(
             RData::parse(RecordType::MX, &mx, 0, n).unwrap().to_text(),
             "10 mail.example.com."
+        );
+    }
+
+    #[test]
+    fn split_and_multiline() {
+        let k = RData::Dnskey {
+            flags: 257,
+            protocol: 3,
+            algorithm: 13,
+            public_key: vec![7u8; 64],
+        };
+        let raw = [0u8; 4];
+        let flat = k.to_text_with(
+            &TextOpts {
+                split: 20,
+                ..Default::default()
+            },
+            &raw,
+        );
+        assert!(flat.starts_with("257 3 13 ") && flat.matches(' ').count() > 4);
+        let ml = k.to_text_with(
+            &TextOpts {
+                split: 20,
+                multiline: true,
+                ..Default::default()
+            },
+            &raw,
+        );
+        assert!(ml.contains("(\n") && ml.ends_with(" )"));
+        let hidden = k.to_text_with(
+            &TextOpts {
+                crypto: false,
+                ..Default::default()
+            },
+            &raw,
+        );
+        assert!(hidden.contains("[key id = "));
+        let unk = RData::A("1.2.3.4".parse().unwrap()).to_text_with(
+            &TextOpts {
+                unknown: true,
+                ..Default::default()
+            },
+            &[1, 2, 3, 4],
+        );
+        assert_eq!(unk, "\\# 4 01020304");
+        let soa = RData::Soa {
+            mname: Name::parse("ns.x").unwrap(),
+            rname: Name::parse("h.x").unwrap(),
+            serial: 1,
+            refresh: 3600,
+            retry: 600,
+            expire: 86_400,
+            minimum: 300,
+        };
+        let t = soa.to_text_with(
+            &TextOpts {
+                multiline: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert!(
+            t.contains("; refresh (1 hour)")
+                && t.contains("; expire (1 day)")
+                && t.contains("; minimum (5 minutes)")
         );
     }
 

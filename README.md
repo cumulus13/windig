@@ -9,7 +9,7 @@
 Windows ships `nslookup` but no `dig`; `windig` fills that gap with a single static `.exe`,
 the familiar `dig` syntax, and a lot more detail in the output.
 
-- 🪟 **Windows first** – discovers the real system DNS servers through the IP Helper API, enables ANSI colors and UTF-8 in
+- 🪟 **Windows first** – discovers the real system DNS servers through the IP Helper API (`windig --servers` shows what it found), enables ANSI colors and UTF-8 in
   `cmd.exe` / PowerShell / Windows Terminal, copes with Windows' ICMP-unreachable quirk on UDP.
 - 🎨 **Beautiful output** – colored record table, emoji section headers, status badges, human readable TTLs,
   and a *NOTES* block that explains what happened (NXDOMAIN cache time, NODATA, CNAME chain, AD flag, TCP fallback, ...).
@@ -18,7 +18,8 @@ the familiar `dig` syntax, and a lot more detail in the output.
 - 🔐 **DNSSEC aware** – `+dnssec`, DS / DNSKEY / RRSIG / NSEC / NSEC3 rendering, key tags, KSK/ZSK hints and
   signature validity ("expires in 12d").
 - 🧭 **`+trace`** – iterative resolution from the root servers with a step-by-step view of every delegation.
-- 🧩 **EDNS(0)** – `+nsid`, buffer size control, Extended DNS Errors (RFC 8914) decoded to names.
+- 🧩 **EDNS(0)** – `+nsid`, `+subnet`, `+cookie`, `+padding`, `+ednsopt`, Extended DNS Errors (RFC 8914) decoded to names.
+- 📦 **Zone transfers & TSIG** – `AXFR`, `IXFR=<serial>`, `-y hmac:name:key`.
 - 🤖 **Script friendly** – `+short`, `+json`, stable exit codes, `NO_COLOR` support, no output decoration when piped.
 - 🛡️ **Robust** – hand-written wire codec that never panics on hostile input (fuzz-style tests), bounded compression
   pointer following, retries, EDNS fallback for old servers, parallel multi-server queries.
@@ -60,6 +61,10 @@ windig +trace www.example.org            # walk the delegation chain from the ro
 windig @8.8.8.8 @1.1.1.1 example.com     # query both resolvers in parallel
 windig example.com +json | jq .answer
 windig -f queries.txt +short             # batch mode
+windig @ns1.example.com example.com AXFR -y hmac-sha256:key:c2VjcmV0
+windig +nssearch example.com             # SOA serial from every authoritative server
+windig example.com +subnet=203.0.113.0/24 +cookie +multiline
+windig --servers                         # what DNS servers does windig see on this machine?
 ```
 
 ### What the output looks like
@@ -103,14 +108,19 @@ Colors and emoji switch off automatically when the output is piped.
 
 ## Differences from ISC `dig`
 
-`windig` follows dig's command line (`@server`, `name`, `type`, `+options`, `-x`, `-f`, `-p`, `-4/-6`) and exit
+`windig` follows dig's command line (`@server`, several names/types, `+options`, `-x -f -p -b -k -y -4 -6`) and exit
 codes, but is not a byte-for-byte clone:
 
-- The default view is redesigned (colors, emoji, NOTES); `+short` output is identical to dig's.
-- No `AXFR/IXFR` zone transfers, `-k/-y` TSIG, `+subnet` and `+cookie` yet.
-- Output times are always UTC.
-- Extras: `+json`, `+tls`/`+https` without extra tooling, presets, parallel multi-server queries, EDE decoding,
-  `+ttlunits` on every platform, IDN input.
+- The default view is redesigned (colors, emoji, NOTES); `+short` output matches dig's.
+- Supported dig features include: AXFR/IXFR, TSIG signing, `+trace`, `+nssearch`, `+search`, `+multiline`, `+split`,
+  `+subnet`, `+cookie`, `+padding`, `+qr`, `+yaml`, DoT/DoH with CA/client-certificate options and many more
+  (see [docs/USAGE.md](docs/USAGE.md) for the complete table).
+- Not implemented: TSIG *verification* of responses, `-k` key files in the legacy `.private` format, HMAC-MD5 and
+  HMAC-SHA224, `+http-plain`/`+https-get`, `+sigchase`, `+dscp`, local time zones (output is UTC).
+- Accepted and ignored for script compatibility: `+besteffort +defname +idnin +idnout +keepopen +mapped +showbadcookie
+  +sigchase +ednsnegotiation`.
+- Extras: `+json`, presets, parallel multi-server queries, EDE decoding, IDN input, `--servers` diagnostics.
+- Certificates are **always** validated for DoT/DoH (dig does so only with `+tls-ca`); use `+tls-ca=FILE` for private CAs.
 
 ## Using it as a library
 
@@ -155,8 +165,9 @@ to build the `ring` crypto dependency; nothing else (no NASM, no CMake).
 
 ## Releasing (maintainers)
 
-1. Update `version` in `Cargo.toml` and `CHANGELOG.md` and `VERSION`; commit `Cargo.lock`.
-2. `git tag v0.1.0 && git push origin v0.1.0`.
+1. Update `version` in `Cargo.toml` and `CHANGELOG.md`; commit `Cargo.lock`.
+2. Add the repository secret `CARGO_REGISTRY_TOKEN` (crates.io → Account Settings → API Tokens).
+3. `git tag v0.1.0 && git push origin v0.1.0`.
 
 The *Release* workflow verifies that the tag matches `Cargo.toml`, builds and tests all targets, creates the GitHub
 release with archives plus `SHA256SUMS.txt`, and finally runs `cargo publish`. Tags containing a `-` (for example

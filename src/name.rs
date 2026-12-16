@@ -164,6 +164,24 @@ impl Name {
                 .all(|(a, b)| a.eq_ignore_ascii_case(b))
     }
 
+    /// ASCII-lowercased copy (canonical form for signatures).
+    pub fn to_lowercase(&self) -> Name {
+        Name {
+            labels: self.labels.iter().map(|l| l.to_ascii_lowercase()).collect(),
+        }
+    }
+
+    /// The parent name (`None` for the root).
+    pub fn parent(&self) -> Option<Name> {
+        if self.labels.is_empty() {
+            None
+        } else {
+            Some(Name {
+                labels: self.labels[1..].to_vec(),
+            })
+        }
+    }
+
     /// `true` if `self` equals or lies below `parent`.
     pub fn is_subdomain_of(&self, parent: &Name) -> bool {
         let (a, b) = (self.labels.len(), parent.labels.len());

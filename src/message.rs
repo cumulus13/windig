@@ -62,6 +62,8 @@ pub struct Record {
     pub class: RecordClass,
     pub ttl: u32,
     pub rdata: RData,
+    /// RDATA exactly as received (for RFC 3597 output).
+    pub raw: Vec<u8>,
 }
 
 /// One EDNS(0) option.
@@ -212,6 +214,7 @@ fn read_record(r: &mut Reader<'_>) -> Result<Record> {
         RData::parse(rtype, r.buf, start, rdlen)
             .unwrap_or_else(|_| RData::Unknown(r.buf[start..start + rdlen].to_vec()))
     };
+    let raw = r.buf[start..start + rdlen].to_vec();
     r.pos = start + rdlen;
     // For OPT the "class" carries the UDP size; keep it raw inside RecordClass.
     Ok(Record {
@@ -220,6 +223,7 @@ fn read_record(r: &mut Reader<'_>) -> Result<Record> {
         class: RecordClass(class),
         ttl,
         rdata,
+        raw,
     })
 }
 
@@ -250,59 +254,115 @@ fn decode_opt(rec: &Record) -> Edns {
 }
 
 /// EDNS parameters to send with a query.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct EdnsRequest {
     /// Advertised UDP payload size.
     pub udp_size: u16,
     /// Set the DO (DNSSEC OK) bit.
     pub dnssec_ok: bool,
-    /// Ask the server to identify itself.
-    pub nsid: bool,
+    /// Extra EDNS flag bits (`+ednsflags`), OR-ed with DO.
+    pub flags: u16,
+    /// Options to attach (NSID, client subnet, cookie, ...).
+    pub options: Vec<EdnsOption>,
+    /// Pad the query to a multiple of this many bytes (RFC 7830); 0 = off.
+    pub padding: u16,
 }
 
-/// Flag bits of a query.
-#[derive(Clone, Copy, Debug)]
+/// Header bits and opcode of a query.
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(missing_docs)]
 pub struct QueryFlags {
-    /// Recursion desired.
     pub rd: bool,
-    /// Authentic data.
     pub ad: bool,
-    /// Checking disabled.
     pub cd: bool,
+    pub aa: bool,
+    pub tc: bool,
+    pub ra: bool,
+    pub z: bool,
+    pub opcode: u8,
+    /// Send no question section at all (`+header-only`).
+    pub header_only: bool,
+}
+
+/// Everything needed to encode a query.
+pub struct QuerySpec<'a> {
+    /// Message ID.
+    pub id: u16,
+    /// Name to look up.
+    pub name: &'a Name,
+    /// Record type.
+    pub qtype: RecordType,
+    /// Record class.
+    pub qclass: RecordClass,
+    /// Header flags.
+    pub flags: QueryFlags,
+    /// EDNS parameters (`None` = no OPT record).
+    pub edns: Option<EdnsRequest>,
+    /// For IXFR: the serial the client already has.
+    pub ixfr_serial: Option<u32>,
+    /// Sign the message with TSIG.
+    pub tsig: Option<&'a crate::tsig::TsigKey>,
 }
 
 /// Encode a single-question query.
-pub fn build_query(
-    id: u16,
-    name: &Name,
-    qtype: RecordType,
-    qclass: RecordClass,
-    flags: QueryFlags,
-    edns: Option<EdnsRequest>,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(&id.to_be_bytes());
-    let f: u16 =
-        (u16::from(flags.rd) << 8) | (u16::from(flags.ad) << 5) | (u16::from(flags.cd) << 4);
-    out.extend_from_slice(&f.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&[0, 0, 0, 0]);
-    out.extend_from_slice(&u16::from(edns.is_some()).to_be_bytes());
-    name.write_wire(&mut out);
-    out.extend_from_slice(&qtype.0.to_be_bytes());
-    out.extend_from_slice(&qclass.0.to_be_bytes());
-    if let Some(e) = edns {
+pub fn build_query(q: &QuerySpec<'_>) -> Vec<u8> {
+    let f = q.flags;
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(&q.id.to_be_bytes());
+    let bits: u16 = (u16::from(f.opcode & 0xF) << 11)
+        | (u16::from(f.aa) << 10)
+        | (u16::from(f.tc) << 9)
+        | (u16::from(f.rd) << 8)
+        | (u16::from(f.ra) << 7)
+        | (u16::from(f.z) << 6)
+        | (u16::from(f.ad) << 5)
+        | (u16::from(f.cd) << 4);
+    out.extend_from_slice(&bits.to_be_bytes());
+    out.extend_from_slice(&u16::from(!f.header_only).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&u16::from(q.ixfr_serial.is_some()).to_be_bytes());
+    out.extend_from_slice(&u16::from(q.edns.is_some()).to_be_bytes());
+    if !f.header_only {
+        q.name.write_wire(&mut out);
+        out.extend_from_slice(&q.qtype.0.to_be_bytes());
+        out.extend_from_slice(&q.qclass.0.to_be_bytes());
+    }
+    if let Some(serial) = q.ixfr_serial {
+        q.name.write_wire(&mut out);
+        out.extend_from_slice(&RecordType::SOA.0.to_be_bytes());
+        out.extend_from_slice(&q.qclass.0.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&22u16.to_be_bytes());
+        out.extend_from_slice(&[0, 0]); // mname ".", rname "."
+        out.extend_from_slice(&serial.to_be_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+    }
+    if let Some(e) = &q.edns {
+        let mut opts: Vec<u8> = Vec::new();
+        for o in &e.options {
+            opts.extend_from_slice(&o.code.to_be_bytes());
+            opts.extend_from_slice(&(o.data.len() as u16).to_be_bytes());
+            opts.extend_from_slice(&o.data);
+        }
+        if e.padding > 0 {
+            let total = out.len() + 11 + opts.len() + 4;
+            let block = usize::from(e.padding);
+            let pad = (block - total % block) % block;
+            opts.extend_from_slice(&12u16.to_be_bytes());
+            opts.extend_from_slice(&(pad as u16).to_be_bytes());
+            opts.extend(std::iter::repeat_n(0u8, pad));
+        }
         out.push(0); // root owner name
         out.extend_from_slice(&RecordType::OPT.0.to_be_bytes());
         out.extend_from_slice(&e.udp_size.to_be_bytes());
         out.extend_from_slice(&[0, 0]); // ext rcode, version
-        out.extend_from_slice(&(if e.dnssec_ok { 0x8000u16 } else { 0 }).to_be_bytes());
-        if e.nsid {
-            out.extend_from_slice(&4u16.to_be_bytes());
-            out.extend_from_slice(&[0, 3, 0, 0]);
-        } else {
-            out.extend_from_slice(&0u16.to_be_bytes());
-        }
+        let flags = (if e.dnssec_ok { 0x8000u16 } else { 0 }) | e.flags;
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&(opts.len() as u16).to_be_bytes());
+        out.extend_from_slice(&opts);
+    }
+    if let Some(key) = q.tsig {
+        crate::tsig::sign(&mut out, key, crate::util::unix_now());
     }
     out
 }
@@ -326,22 +386,29 @@ mod tests {
     #[test]
     fn query_roundtrip() {
         let name = Name::parse("example.com").unwrap();
-        let q = build_query(
-            7,
-            &name,
-            RecordType::MX,
-            RecordClass::IN,
-            QueryFlags {
+        let q = build_query(&QuerySpec {
+            id: 7,
+            name: &name,
+            qtype: RecordType::MX,
+            qclass: RecordClass::IN,
+            flags: QueryFlags {
                 rd: true,
-                ad: false,
-                cd: false,
+                ..Default::default()
             },
-            Some(EdnsRequest {
+            edns: Some(EdnsRequest {
                 udp_size: 1232,
                 dnssec_ok: true,
-                nsid: true,
+                options: vec![EdnsOption {
+                    code: 3,
+                    data: vec![],
+                }],
+                padding: 64,
+                ..Default::default()
             }),
-        );
+            ixfr_serial: None,
+            tsig: None,
+        });
+        assert_eq!(q.len() % 64, 0);
         let m = Message::from_wire(&q).unwrap();
         assert_eq!(m.header.id, 7);
         assert!(m.header.rd && !m.header.qr);

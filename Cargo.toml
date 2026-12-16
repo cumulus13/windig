@@ -1,6 +1,6 @@
 [package]
 name = "windig"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 authors = ["Hadi Cahyadi <cumulus13@gmail.com>"]
 description = "A modern, colorful and complete 'dig' for Windows (and Linux/macOS): UDP/TCP/DoT/DoH, DNSSEC records, +trace, JSON output."
@@ -20,15 +20,20 @@ path = "src/lib.rs"
 name = "windig"
 path = "src/main.rs"
 
+[[bin]]
+name = "dig"
+path = "src/main.rs"
+
 [dependencies]
 serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 clap-version-flag = "1.0.7"
+socket2 = "0.6"
+ring = "0.17"
 
 [target.'cfg(windows)'.dependencies]
-ipconfig = "0.3"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [profile.release]
 opt-level = 3

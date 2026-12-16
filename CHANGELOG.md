@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-15
+
+### Fixed
+- **Windows: system DNS servers were not detected** (fell back to 1.1.1.1/8.8.8.8). Detection is rewritten on top of
+  `GetAdaptersAddresses` + `GetNetworkParams` (every adapter, gateway-aware, DNS suffix list, error reporting).
+  New `windig --servers` shows exactly what was found, what was ignored and why.
+- Error messages now follow dig: `;; communications error to 127.0.0.1#53: connection refused`, followed by
+  `;; no servers could be reached` and a hint when a local resolver is not running.
+- Fixed `+nonsid`; several names on one command line (`windig a.com MX b.com A`) now work.
+
+### Added
+- Zone transfers: `AXFR`, `IXFR=<serial>` (TCP or `+tls`), `+onesoa`.
+- TSIG request signing: `-y [hmac:]name:key`, `-k keyfile` (sha1/256/384/512).
+- Header: `+aaflag +raflag +tcflag +zflag +opcode=N +qid=N +header-only`.
+- EDNS: `+subnet`, `+cookie[=hex]` (with BADCOOKIE retry), `+padding=N`, `+expire`, `+keepalive`, `+ednsopt`, `+ednsflags`;
+  all options in responses are decoded in the OPT section.
+- Search: `+search +ndots +domain +showsearch`, `+nssearch` (SOA from every authoritative server).
+- TLS: `+tls-hostname +tls-ca=FILE +tls-certfile +tls-keyfile`, `+https=/path`, `-b` source address (UDP, TCP, TLS, DoH).
+- Output: `+multiline`, `+split=N`, `+rrcomments`, `+ttlid`, `+cl`, `+crypto`, `+unknownformat`, `+identify`, `+qr`, `+yaml`,
+  `+fail`; accepted-and-ignored compatibility options (`+besteffort +idnin +idnout +mapped ...`).
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

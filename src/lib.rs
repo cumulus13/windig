@@ -25,8 +25,11 @@ pub mod servers;
 pub mod style;
 pub mod trace;
 pub mod transport;
+pub mod tsig;
 pub mod types;
 pub mod util;
+#[cfg(windows)]
+mod winnet;
 
 /// Crate version, as reported by `windig -V`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

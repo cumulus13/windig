@@ -162,53 +162,116 @@ pub fn pick(addrs: &[IpAddr], family: Family) -> Option<IpAddr> {
     }
 }
 
-/// DNS servers configured on this machine, most relevant first.
-pub fn system_servers() -> Vec<IpAddr> {
-    let mut out: Vec<IpAddr> = Vec::new();
-    for ip in platform_servers() {
-        let site_local = matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xFFC0) == 0xFEC0);
-        if !ip.is_unspecified() && !site_local && !out.contains(&ip) {
-            out.push(ip);
+/// A DNS server found in the operating system configuration.
+#[derive(Clone, Debug)]
+pub struct Found {
+    /// Address.
+    pub ip: IpAddr,
+    /// Where it was found (adapter name, `/etc/resolv.conf`, ...).
+    pub source: String,
+    /// The owning adapter is up (always `true` outside Windows).
+    pub up: bool,
+    /// The owning adapter has a default gateway.
+    pub gateway: bool,
+}
+
+/// Everything learned about the system DNS configuration.
+#[derive(Clone, Debug, Default)]
+pub struct SystemDns {
+    /// Servers in priority order (duplicates and placeholders removed).
+    pub servers: Vec<Found>,
+    /// Everything the operating system reported, unfiltered (for `--servers`).
+    pub all: Vec<Found>,
+    /// DNS search suffixes.
+    pub search: Vec<String>,
+    /// Diagnostic messages (API failures, ...).
+    pub notes: Vec<String>,
+}
+
+/// Discover the DNS configuration of this machine.
+pub fn system_dns() -> SystemDns {
+    let (raw, search, notes) = platform_dns();
+    let reported = raw.clone();
+    let mut all: Vec<Found> = Vec::new();
+    for f in raw {
+        let site_local = matches!(f.ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xFFC0) == 0xFEC0);
+        if !f.ip.is_unspecified() && !site_local && !all.iter().any(|x| x.ip == f.ip) {
+            all.push(f);
         }
     }
-    out
+    // Prefer adapters that are up and carry a default route; adapters that are down are a last resort
+    // (stale VPN / virtual NIC entries).
+    let any_up = all.iter().any(|f| f.up);
+    let mut servers: Vec<Found> = all.into_iter().filter(|f| f.up || !any_up).collect();
+    servers.sort_by_key(|f| (!f.up, !f.gateway));
+    SystemDns {
+        servers,
+        all: reported,
+        search,
+        notes,
+    }
+}
+
+/// DNS server addresses configured on this machine, most relevant first.
+pub fn system_servers() -> Vec<IpAddr> {
+    system_dns().servers.into_iter().map(|f| f.ip).collect()
 }
 
 #[cfg(windows)]
-fn platform_servers() -> Vec<IpAddr> {
-    let mut adapters = match ipconfig::get_adapters() {
-        Ok(a) => a,
-        Err(_) => return Vec::new(),
-    };
-    // Adapters with a default gateway are the ones actually carrying traffic.
-    adapters.sort_by_key(|a| a.gateways().is_empty());
-    let mut v = Vec::new();
-    for a in adapters
-        .iter()
-        .filter(|a| a.oper_status() == ipconfig::OperStatus::IfOperStatusUp)
-    {
-        v.extend(a.dns_servers().iter().copied());
-    }
-    v
+fn platform_dns() -> (Vec<Found>, Vec<String>, Vec<String>) {
+    crate::winnet::discover()
 }
 
 #[cfg(not(windows))]
-fn platform_servers() -> Vec<IpAddr> {
-    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    parse_resolv_conf(&text)
+fn platform_dns() -> (Vec<Found>, Vec<String>, Vec<String>) {
+    match std::fs::read_to_string("/etc/resolv.conf") {
+        Ok(text) => {
+            let servers = parse_resolv_conf(&text)
+                .into_iter()
+                .map(|ip| Found {
+                    ip,
+                    source: "/etc/resolv.conf".into(),
+                    up: true,
+                    gateway: true,
+                })
+                .collect();
+            (servers, parse_resolv_search(&text), Vec::new())
+        }
+        Err(e) => (
+            Vec::new(),
+            Vec::new(),
+            vec![format!("cannot read /etc/resolv.conf: {e}")],
+        ),
+    }
 }
 
 /// Extract `nameserver` entries from resolv.conf text.
 pub fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
     text.lines()
         .filter_map(|l| {
-            let l = l.trim();
-            let rest = l.strip_prefix("nameserver")?;
+            let rest = l.trim().strip_prefix("nameserver")?;
             let tok = rest.split_whitespace().next()?;
             // strip an IPv6 zone id such as fe80::1%eth0
             tok.split('%').next()?.parse::<IpAddr>().ok()
         })
         .collect()
+}
+
+/// Extract the `search` / `domain` suffixes from resolv.conf text.
+pub fn parse_resolv_search(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let l = l.trim();
+        if let Some(rest) = l
+            .strip_prefix("search")
+            .or_else(|| l.strip_prefix("domain"))
+        {
+            if rest.starts_with(char::is_whitespace) {
+                out = rest.split_whitespace().map(String::from).collect();
+            }
+        }
+    }
+    out
 }
 
 /// Public fallbacks used when no system resolver can be found.

@@ -2,11 +2,12 @@
 
 use crate::error::{Error, Result};
 use crate::servers::Upstream;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,40 +46,96 @@ impl fmt::Display for Transport {
     }
 }
 
+/// Network-level knobs shared by all transports.
+#[derive(Clone, Debug, Default)]
+pub struct NetOpts {
+    /// Local source address (`-b`).
+    pub bind: Option<IpAddr>,
+    /// Expected TLS server name (`+tls-hostname`).
+    pub tls_hostname: Option<String>,
+    /// PEM file with the CA certificates to trust (`+tls-ca=file`); default: bundled Mozilla roots.
+    pub tls_ca: Option<String>,
+    /// Client certificate chain, PEM (`+tls-certfile`).
+    pub tls_cert: Option<String>,
+    /// Client private key, PEM (`+tls-keyfile`).
+    pub tls_key: Option<String>,
+    /// DoH request path override (`+https=/path`).
+    pub https_path: Option<String>,
+}
+
+/// A bidirectional byte stream (TCP or TLS).
+pub trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
 /// Send `query` and return the raw response bytes.
 pub fn exchange(
     up: &Upstream,
     transport: Transport,
     query: &[u8],
     timeout: Duration,
+    net: &NetOpts,
 ) -> Result<Vec<u8>> {
-    let addr = up.socket_addr(transport);
     match transport {
-        Transport::Udp => udp(addr, query, timeout),
-        Transport::Tcp => {
-            let mut s = TcpStream::connect_timeout(&addr, timeout)?;
-            s.set_read_timeout(Some(timeout))?;
-            s.set_write_timeout(Some(timeout))?;
-            s.set_nodelay(true).ok();
-            framed(&mut s, query)
+        Transport::Udp => udp(up.socket_addr(transport), query, timeout, net),
+        Transport::Tcp | Transport::Tls => {
+            let mut s = open_stream(up, transport, timeout, net)?;
+            write_frame(&mut s, query)?;
+            read_frame(&mut s)
         }
-        Transport::Tls => {
-            let mut s = tls_stream(up, addr, timeout, b"dot")?;
-            framed(&mut s, query)
-        }
-        Transport::Https => doh(up, addr, query, timeout),
+        Transport::Https => doh(up, up.socket_addr(transport), query, timeout, net),
     }
 }
 
-fn udp(addr: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
-    let bind: SocketAddr = if addr.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
+/// Connect a TCP or TLS stream.
+pub fn open_stream(
+    up: &Upstream,
+    transport: Transport,
+    timeout: Duration,
+    net: &NetOpts,
+) -> Result<Box<dyn Stream>> {
+    let addr = up.socket_addr(transport);
+    match transport {
+        Transport::Tcp => Ok(Box::new(tcp_connect(addr, timeout, net)?)),
+        Transport::Tls => Ok(Box::new(tls_stream(up, addr, timeout, b"dot", net)?)),
+        _ => Err(Error::Usage("only TCP and TLS carry zone transfers".into())),
     }
-    .parse()
-    .expect("static address");
-    let sock = UdpSocket::bind(bind)?;
+}
+
+fn tcp_connect(addr: SocketAddr, timeout: Duration, net: &NetOpts) -> Result<TcpStream> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    if let Some(b) = net.bind {
+        if b.is_ipv4() != addr.is_ipv4() {
+            return Err(Error::Usage(
+                "-b address family does not match the server".into(),
+            ));
+        }
+        sock.bind(&SocketAddr::new(b, 0).into())?;
+    }
+    sock.connect_timeout(&addr.into(), timeout)?;
+    let s: TcpStream = sock.into();
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    s.set_nodelay(true).ok();
+    Ok(s)
+}
+
+fn udp(addr: SocketAddr, query: &[u8], timeout: Duration, net: &NetOpts) -> Result<Vec<u8>> {
+    let local = match net.bind {
+        Some(b) if b.is_ipv4() == addr.is_ipv4() => SocketAddr::new(b, 0),
+        Some(_) => {
+            return Err(Error::Usage(
+                "-b address family does not match the server".into(),
+            ))
+        }
+        None if addr.is_ipv4() => "0.0.0.0:0".parse().expect("static address"),
+        None => "[::]:0".parse().expect("static address"),
+    };
+    let sock = UdpSocket::bind(local)?;
     sock.connect(addr)?;
     sock.send(query)?;
     let deadline = Instant::now() + timeout;
@@ -111,13 +168,17 @@ fn udp(addr: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
     }
 }
 
-/// RFC 1035 §4.2.2 framing: two-byte length prefix.
-fn framed<S: Read + Write>(s: &mut S, query: &[u8]) -> Result<Vec<u8>> {
+/// Write a message with the RFC 1035 §4.2.2 two-byte length prefix.
+pub fn write_frame<S: Write + ?Sized>(s: &mut S, query: &[u8]) -> Result<()> {
     let mut msg = Vec::with_capacity(query.len() + 2);
     msg.extend_from_slice(&(query.len() as u16).to_be_bytes());
     msg.extend_from_slice(query);
     s.write_all(&msg).map_err(map_timeout)?;
-    s.flush().map_err(map_timeout)?;
+    s.flush().map_err(map_timeout)
+}
+
+/// Read one length-prefixed message.
+pub fn read_frame<S: Read + ?Sized>(s: &mut S) -> Result<Vec<u8>> {
     let mut len = [0u8; 2];
     s.read_exact(&mut len).map_err(map_timeout)?;
     let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
@@ -140,37 +201,91 @@ fn tls_stream(
     addr: SocketAddr,
     timeout: Duration,
     alpn: &[u8],
+    net: &NetOpts,
 ) -> Result<TlsStream> {
     // ring is deprecated upstream only because it lacks post-quantum key exchange; it keeps the
     // build toolchain-free on Windows (no NASM/CMake) and is fine for DNS transport security.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+
+    let roots = match &net.tls_ca {
+        Some(path) => {
+            let mut store = RootCertStore::empty();
+            let mut n = 0;
+            for cert in CertificateDer::pem_file_iter(path)
+                .map_err(|e| Error::Tls(format!("cannot read CA file '{path}': {e}")))?
+            {
+                let cert =
+                    cert.map_err(|e| Error::Tls(format!("bad certificate in '{path}': {e}")))?;
+                store
+                    .add(cert)
+                    .map_err(|e| Error::Tls(format!("bad CA certificate in '{path}': {e}")))?;
+                n += 1;
+            }
+            if n == 0 {
+                return Err(Error::Tls(format!("no certificates found in '{path}'")));
+            }
+            store
+        }
+        None => RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        },
     };
-    let mut cfg = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Tls(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let mut cfg = match (&net.tls_cert, &net.tls_key) {
+        (Some(c), Some(k)) => {
+            let chain = CertificateDer::pem_file_iter(c)
+                .map_err(|e| Error::Tls(format!("cannot read client certificate '{c}': {e}")))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::Tls(format!("bad client certificate '{c}': {e}")))?;
+            let key = PrivateKeyDer::from_pem_file(k)
+                .map_err(|e| Error::Tls(format!("cannot read client key '{k}': {e}")))?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|e| Error::Tls(e.to_string()))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(Error::Usage(
+                "+tls-certfile and +tls-keyfile must be used together".into(),
+            ))
+        }
+    };
     cfg.alpn_protocols = vec![alpn.to_vec()];
-    let name = ServerName::try_from(up.tls_name.clone())
-        .map_err(|_| Error::Tls(format!("invalid TLS server name '{}'", up.tls_name)))?;
+
+    let host = net
+        .tls_hostname
+        .clone()
+        .unwrap_or_else(|| up.tls_name.clone());
+    let name = ServerName::try_from(host.clone())
+        .map_err(|_| Error::Tls(format!("invalid TLS server name '{host}'")))?;
     let conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| Error::Tls(e.to_string()))?;
-    let tcp = TcpStream::connect_timeout(&addr, timeout)?;
-    tcp.set_read_timeout(Some(timeout))?;
-    tcp.set_write_timeout(Some(timeout))?;
-    tcp.set_nodelay(true).ok();
+    let tcp = tcp_connect(addr, timeout, net)?;
     Ok(StreamOwned::new(conn, tcp))
 }
 
-fn doh(up: &Upstream, addr: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
-    let mut s = tls_stream(up, addr, timeout, b"http/1.1")?;
+fn doh(
+    up: &Upstream,
+    addr: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+    net: &NetOpts,
+) -> Result<Vec<u8>> {
+    let mut s = tls_stream(up, addr, timeout, b"http/1.1", net)?;
+    let host = net
+        .tls_hostname
+        .clone()
+        .unwrap_or_else(|| up.tls_name.clone());
+    let path = net
+        .https_path
+        .clone()
+        .unwrap_or_else(|| up.doh_path.clone());
     let req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: windig/{}\r\nAccept: application/dns-message\r\n\
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: windig/{}\r\nAccept: application/dns-message\r\n\
          Content-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        up.doh_path,
-        up.tls_name,
         crate::VERSION,
         query.len()
     );

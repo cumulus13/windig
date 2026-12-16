@@ -62,12 +62,48 @@ Boolean options can be negated with a `no` prefix: `+norecurse`, `+nocolor`, …
 | `+nsid` | off | Ask the server to identify itself (implies `+edns`) |
 | `+trace` | off | Iterate from the root servers (see below) |
 
+### Header, EDNS and security options
+
+| Option | Description |
+|--------|-------------|
+| `+aaflag` `+raflag` `+tcflag` `+zflag` `+adflag` `+cdflag` `+rdflag` | Set the corresponding header bit in the query |
+| `+opcode=N`, `+qid=N` | Opcode (0-15) / fixed message ID |
+| `+header-only` | Send a query without a question section |
+| `+ednsflags=N` | Extra EDNS flag bits (decimal or `0x..`) |
+| `+ednsopt=CODE[:HEX]` | Arbitrary EDNS option |
+| `+subnet=ADDR[/LEN]` | EDNS client subnet (RFC 7871); `+subnet=0` = "do not use my address" |
+| `+cookie[=HEX]` | DNS cookie (RFC 7873); a BADCOOKIE answer is retried automatically with the server cookie |
+| `+padding=N` | Pad the query to a multiple of N bytes (RFC 7830; default block 128) |
+| `+expire`, `+keepalive` | EDNS EXPIRE / TCP-KEEPALIVE options |
+| `-y [hmac:]name:secret`, `-k FILE` | Sign the query with TSIG (hmac-sha1/256/384/512, default sha256); BIND key file format for `-k`. Responses are not verified. |
+| `-b ADDR` | Source address for UDP, TCP, TLS and DoH |
+| `+tls-hostname=NAME` | Name to validate the certificate against (and DoH `Host`) |
+| `+tls-ca=FILE` | Trust only the CA certificates in this PEM file (default: bundled Mozilla roots) |
+| `+tls-certfile=FILE` `+tls-keyfile=FILE` | Client certificate for mutual TLS |
+| `+https=/path` | DoH request path (default `/dns-query`) |
+
+### Name search and zone transfers
+
+| Option | Description |
+|--------|-------------|
+| `+search`, `+ndots=N`, `+domain=NAME`, `+showsearch` | Apply the system search list (Windows: DNS suffixes of active adapters; Unix: `search`/`domain`); NXDOMAIN moves on to the next candidate, `+showsearch` prints every attempt |
+| `+nssearch` | Find the zone, then ask **every** authoritative server for its SOA serial and latency |
+| `AXFR`, `IXFR=<serial>` | Zone transfer over TCP (or TLS with `+tls`); records of all messages are merged into one answer section |
+| `+onesoa` | AXFR: print the SOA only once |
+
 ### Output
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `+short` | off | Only the RDATA of the answer section, one per line (dig compatible) |
-| `+json` | off | One JSON document (array when several results) |
+| `+short` | off | Only the RDATA of the answer section, one per line (dig compatible); with `+identify` appends the server and time |
+| `+json` / `+yaml` | off | One JSON document (array when several results) / the same structure as YAML |
+| `+multiline` | off | dig style expanded SOA and wrapped keys/signatures (implies `+split=56`) |
+| `+split=N` | 0 | Split long base64/hex fields into N-character chunks |
+| `+qr` | off | Show the query that was sent |
+| `+cl` `+ttlid` `+rrcomments` | on | Show the class / TTL columns / per-record comments |
+| `+crypto` | on | `+nocrypto` hides keys, signatures and digests |
+| `+unknownformat` | off | RFC 3597 `\\# len hex` for every record |
+| `+fail` | on | Stop at SERVFAIL; `+nofail` tries the next server |
 | `+cmd` | off | Print the `; <<>> windig … <<>> args` line |
 | `+comments` | on | Headers, flags, OPT section, NOTES |
 | `+question` `+answer` `+authority` `+additional` | on | Individual sections |
@@ -170,12 +206,28 @@ windig example.com A +tls @tls://dns.quad9.net +stats
 windig example.com +json | jq -r '.answer[].data'
 ```
 
-## 11. Troubleshooting
+## 11. Which DNS servers does windig use? (`--servers`)
+
+```text
+> windig --servers
+🖧 System DNS configuration
+  1. 192.168.1.1        adapter 'Wi-Fi' [default route]
+  2. 1.1.1.1            GetNetworkParams [default route]
+  search list: home.lan
+  ignored:
+    fec0:0:0:ffff::1 (adapter 'Ethernet', adapter down)
+```
+
+Adapters that are up and have a default route come first; adapters that are down are used only when nothing else exists;
+IPv6 site-local placeholders (`fec0:0:0:ffff::*`) are dropped. If nothing is found, windig warns and falls back to
+1.1.1.1 / 8.8.8.8. Please include the output of `windig --servers` in bug reports.
+
+## 12. Troubleshooting
 
 | Symptom | Fix |
 |---------|-----|
 | `connection timed out; no servers could be reached` | Firewall / VPN blocks UDP 53; try `+tcp`, `+tls` or `+https`, or another server |
-| `connection refused` | Nothing listens on that port (UDP is reported via ICMP) |
+| `communications error to X#53: connection refused` | Nothing listens on that address/port (UDP is reported via ICMP); for `127.0.0.1` start your local resolver or pick another server |
 | Garbled emoji in an old console | `+noemoji`, or use Windows Terminal |
 | `TLS error: …certificate…` | The server name must match its certificate: use `@tls://dns.example.net` rather than an IP for private resolvers |
 | Colors missing in a pipe | Intended; use `+color` or `CLICOLOR_FORCE=1` |
